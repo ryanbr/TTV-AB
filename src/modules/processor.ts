@@ -12,6 +12,7 @@ function _resetStreamAdState(info) {
 	info.IsUsingFallbackStream = false;
 	info.IsUsingBackupStream = false;
 	info.RequestedAds?.clear?.();
+	info.SpoofedAdIds?.clear?.();
 	info.FailedBackupPlayerTypes?.clear?.();
 	info.ActiveBackupPlayerType = null;
 	info.ActiveBackupResolution = null;
@@ -646,6 +647,7 @@ function _createStreamInfo(context) {
 		UsherBaseUrl: "",
 		UsherParams: "",
 		RequestedAds: new Set(),
+		SpoofedAdIds: new Set(),
 		FailedBackupPlayerTypes: new Map(),
 		Urls: Object.create(null),
 		ResolutionList: [],
@@ -908,6 +910,12 @@ async function _processM3U8(url, text, realFetch) {
 	}
 
 	if (hasAds) {
+		// Fire-and-forget GQL ad-tracking spoof on every ad-laden poll. Tells
+		// Twitch the user "watched" the ad (impression/quartile/pod-complete
+		// beacons a real player would send). Twitch surfaces one ad's DATERANGE
+		// per poll in multi-ad pods, so this must run every poll — info.SpoofedAdIds
+		// dedups so each ad is spoofed once (full N/N coverage). See api.ts.
+		_notifyAdComplete(text, info).catch(() => {});
 		if (info.IsHoldingBackupAfterAd) {
 			if (info.LastCleanBackupM3U8) {
 				const now = Date.now();
@@ -1134,11 +1142,6 @@ async function _processM3U8(url, text, realFetch) {
 			__TTVAB_STATE__.CurrentAdMediaKey = info.MediaKey;
 			__TTVAB_STATE__.LastAdDetectedAt = now;
 			info.FailedBackupPlayerTypes?.clear?.();
-			// Fire-and-forget GQL ad-tracking spoof. Tells Twitch the user
-			// "watched" the ad, mimicking the impression/quartile/pod-complete
-			// beacons a real player would send. May reduce anti-adblock
-			// detection scoring. See _notifyAdComplete in api.ts.
-			_notifyAdComplete(text).catch(() => {});
 			if (!isContinuingAdCycle) {
 				_incrementAdsBlocked(info.ChannelName, info.MediaKey);
 			}

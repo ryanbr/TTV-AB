@@ -288,16 +288,22 @@ async function _getToken(playbackContext, playerType, realFetch) {
 	}
 }
 
-// Spoof ad completion to Twitch's GQL endpoint when an ad break is detected.
-// Twitch's player would normally fire video_ad_impression + 4 quartile_complete
-// + pod_complete beacons as the ad plays. With ad-blocking, those beacons never
+// Spoof ad completion to Twitch's GQL endpoint on every ad-laden poll. Twitch's
+// player would normally fire video_ad_impression + 4 quartile_complete +
+// pod_complete beacons as the ad plays. With ad-blocking, those beacons never
 // fire — a fingerprintable signal that may feed Twitch's anti-adblock detection.
-// Spoofing them mimics the "watched the ad" telemetry that a normal viewer
-// produces. Per-ad iteration: each ad in a pod has its own DATERANGE entry
-// with its own RADS-token + creative/order/line-item-id + position. All 6
-// events for an ad are sent in one batched POST (Twitch supports JSON-array
-// batched operations natively). Failures swallowed — never blocks ad-block flow.
-async function _notifyAdComplete(textStr: string): Promise<void> {
+// Spoofing them mimics the "watched the ad" telemetry a normal viewer produces.
+// Multi-ad pods: Twitch reveals each ad's DATERANGE only when that ad starts
+// playing, so a 6-ad pod surfaces ONE ad per m3u8 poll across the break. This
+// runs on every ad-laden poll; info.SpoofedAdIds dedups across polls so each ad
+// is spoofed exactly once as it appears (full N/N pod coverage). pod_complete
+// is sent once per pod (on the ad completing it), not per ad. All events for an
+// ad are sent in one batched POST (Twitch supports JSON-array batched operations
+// natively). Failures swallowed — never blocks ad-block flow.
+async function _notifyAdComplete(
+	textStr: string,
+	info?: { SpoofedAdIds?: Set<string>; ActiveBackupPlayerType?: string | null },
+): Promise<void> {
 	try {
 		if (__TTVAB_STATE__.DisableAdSpoofing) return;
 		if (!textStr || typeof textStr !== "string") return;
@@ -317,11 +323,34 @@ async function _notifyAdComplete(textStr: string): Promise<void> {
 			return;
 		}
 
-		const podLength = matches.length;
-		let spoofedCount = 0;
+		const spoofedSet = info?.SpoofedAdIds || null;
+		// True pod size from the m3u8 attribute (present on each DATERANGE); fall
+		// back to visible-match count if absent. Keeps total_ads consistent across
+		// all ads in the pod even though they surface one poll at a time.
+		const podLenMatch = textStr.match(/X-TV-TWITCH-AD-POD-LENGTH="(\d+)"/);
+		const podLength = podLenMatch
+			? parseInt(podLenMatch[1], 10)
+			: matches.length;
+		// Hot-path early-out: this runs every ad-laden poll, and a long multi-ad
+		// break has many polls AFTER the whole pod is already spoofed. Once the
+		// dedup set covers the pod, every remaining poll is pure waste — bail
+		// before the per-match parse loop.
+		if (spoofedSet && spoofedSet.size >= podLength) return;
+		let newSpoofed = 0;
 		let firstRollType = "";
+		let podCompleteSent = false;
 
-		for (let i = 0; i < podLength; i++) {
+		for (let i = 0; i < matches.length; i++) {
+			// Cheap ID pre-extract for the dedup check — the DATERANGE capture
+			// always starts with ID="stitched-ad-<UUID>". Checking the dedup set
+			// before the full _parseAttrs() avoids re-parsing every already-
+			// spoofed ad's attribute string on each poll during the spoof phase.
+			const idMatch = matches[i][1].match(/^ID="([^"]+)"/);
+			const stitchedAdId = idMatch ? idMatch[1] : "";
+			// Multi-poll dedup: skip ads already spoofed earlier this break.
+			if (spoofedSet && stitchedAdId && spoofedSet.has(stitchedAdId)) {
+				continue;
+			}
 			const attr = _parseAttrs(matches[i][1]);
 			const radToken = attr["X-TV-TWITCH-AD-RADS-TOKEN"];
 			if (!radToken) {
@@ -335,8 +364,7 @@ async function _notifyAdComplete(textStr: string): Promise<void> {
 				continue;
 			}
 			const rollType = (attr["X-TV-TWITCH-AD-ROLL-TYPE"] || "").toLowerCase();
-			if (i === 0) firstRollType = rollType;
-			const stitchedAdId = attr.ID || "";
+			if (!firstRollType) firstRollType = rollType;
 			// Prefer m3u8's explicit pod-position when present; fall back to index.
 			const adPosition = parseInt(
 				attr["X-TV-TWITCH-AD-POD-POSITION"] || String(i),
@@ -385,15 +413,27 @@ async function _notifyAdComplete(textStr: string): Promise<void> {
 				},
 			});
 
-			// Batch all 6 events for this ad into one GQL POST.
+			// Mark this ad spoofed BEFORE building the batch so the pod-complete
+			// size check below reflects it.
+			if (spoofedSet && stitchedAdId) spoofedSet.add(stitchedAdId);
+			// Batch the events for this ad into one GQL POST.
 			const batch = [
 				makePacket("video_ad_impression"),
 				makePacket("video_ad_quartile_complete", { quartile: 1 }),
 				makePacket("video_ad_quartile_complete", { quartile: 2 }),
 				makePacket("video_ad_quartile_complete", { quartile: 3 }),
 				makePacket("video_ad_quartile_complete", { quartile: 4 }),
-				makePacket("video_ad_pod_complete"),
 			];
+			// pod_complete fires ONCE per pod — not per ad. A real player sends a
+			// single pod_complete after the whole pod finishes; emitting it on
+			// every ad (6× for a 6-ad pod) is itself a fingerprint. Attach it to
+			// the ad that brings the dedup set up to the true pod size. If the pod
+			// never fully surfaces it is correctly never sent. Defensive fallback
+			// (no dedup set): keep per-ad pod_complete so the signal isn't lost.
+			if (!spoofedSet || spoofedSet.size === podLength) {
+				batch.push(makePacket("video_ad_pod_complete"));
+				podCompleteSent = true;
+			}
 
 			const headers: Record<string, string> = {
 				"Client-ID": _C.CLIENT_ID,
@@ -441,12 +481,18 @@ async function _notifyAdComplete(textStr: string): Promise<void> {
 				})
 				.catch(() => {});
 
-			spoofedCount++;
+			newSpoofed++;
 		}
 
-		if (spoofedCount > 0) {
+		if (newSpoofed > 0) {
+			const total = spoofedSet ? spoofedSet.size : newSpoofed;
+			// src = which stream the spoofed DATERANGEs came from (primary vs a
+			// committed backup player-type) — surfaces the stream-swap ad-ID
+			// mixing limitation. pod-complete = whether this poll attached the
+			// single video_ad_pod_complete.
+			const src = info?.ActiveBackupPlayerType || "primary";
 			_log(
-				`[Trace] Spoofed ad completion for ${spoofedCount}/${podLength} ad(s) — roll: ${firstRollType}`,
+				`[Trace] Spoofed ad completion for ${newSpoofed} new ad(s) (${total}/${podLength} pod) — roll: ${firstRollType}, src: ${src}, pod-complete: ${podCompleteSent ? "yes" : "no"}`,
 				"info",
 			);
 		}
